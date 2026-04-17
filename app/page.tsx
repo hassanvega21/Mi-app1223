@@ -1,6 +1,7 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { createClient } from "@/lib/supabase/client";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 type Product = {
   id: string;
@@ -9,10 +10,12 @@ type Product = {
   valor: string; // formatted currency label: "$ 0.00"
 };
 
-function countLabel(count: number) {
-  if (count === 1) return "0 Artículos registrados";
-  return `${count} Artículos registrados`;
-}
+type ProductRow = {
+  id: string;
+  nombre: string;
+  detalle: string;
+  valor: string | number;
+};
 
 function formatMoneyNumber(n: number) {
   return n.toFixed(2);
@@ -25,7 +28,6 @@ function parseMoneyNumber(value: string) {
 }
 
 function sanitizeMoneyNumberInput(value: string) {
-  // Allow only digits and a single decimal point.
   const cleaned = value.replace(/[^0-9.]/g, "");
   const [intPart, ...rest] = cleaned.split(".");
   const frac = rest.join("");
@@ -35,6 +37,20 @@ function sanitizeMoneyNumberInput(value: string) {
 
 function moneyLabelFromNumber(n: number) {
   return `$ ${formatMoneyNumber(n)}`;
+}
+
+function rowToProduct(row: ProductRow): Product {
+  const raw =
+    typeof row.valor === "string"
+      ? Number.parseFloat(row.valor)
+      : Number(row.valor);
+  const n = Number.isFinite(raw) ? raw : 0;
+  return {
+    id: row.id,
+    nombre: row.nombre,
+    detalle: row.detalle,
+    valor: moneyLabelFromNumber(n),
+  };
 }
 
 function UpIcon() {
@@ -97,8 +113,55 @@ export default function Home() {
   const [detalle, setDetalle] = useState<string>("");
   const [valorNumero, setValorNumero] = useState<string>("0.00");
   const [products, setProducts] = useState<Product[]>([]);
+  const [isLoadingInitial, setIsLoadingInitial] = useState(true);
+  const [listError, setListError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
 
   const articulosRegistrados = useMemo(() => products.length, [products]);
+
+  const loadProducts = useCallback(async () => {
+    setListError(null);
+    const supabase = createClient();
+    const { data, error } = await supabase
+      .from("products")
+      .select("id,nombre,detalle,valor")
+      .order("created_at", { ascending: false });
+
+    if (error) {
+      setListError(error.message);
+      setProducts([]);
+      return;
+    }
+
+    setProducts((data as ProductRow[] | null)?.map(rowToProduct) ?? []);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function init() {
+      try {
+        await loadProducts();
+      } catch (e) {
+        if (!cancelled) {
+          setListError(
+            e instanceof Error ? e.message : "No se pudo conectar a Supabase.",
+          );
+          setProducts([]);
+        }
+      } finally {
+        if (!cancelled) {
+          setIsLoadingInitial(false);
+        }
+      }
+    }
+
+    void init();
+    return () => {
+      cancelled = true;
+    };
+  }, [loadProducts]);
 
   function handleAdjustValor(delta: number) {
     const current = parseMoneyNumber(valorNumero);
@@ -106,29 +169,67 @@ export default function Home() {
     setValorNumero(formatMoneyNumber(next));
   }
 
-  function handleAddProduct() {
+  async function handleAddProduct() {
     const nextNombre = nombre.trim();
     const nextDetalle = detalle.trim();
     const nextValorNumber = parseMoneyNumber(valorNumero);
 
     if (!nextNombre || !nextDetalle) return;
 
-    const nextProduct: Product = {
-      id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
-      nombre: nextNombre,
-      detalle: nextDetalle,
-      valor: moneyLabelFromNumber(nextValorNumber),
-    };
+    setActionError(null);
+    setIsSaving(true);
+    try {
+      const supabase = createClient();
+      const { data, error } = await supabase
+        .from("products")
+        .insert({
+          nombre: nextNombre,
+          detalle: nextDetalle,
+          valor: nextValorNumber,
+        })
+        .select("id,nombre,detalle,valor")
+        .single();
 
-    setProducts((prev) => [nextProduct, ...prev]);
-    setNombre("");
-    setDetalle("");
-    setValorNumero("0.00");
+      if (error) {
+        setActionError(error.message);
+        return;
+      }
+
+      if (data) {
+        setProducts((prev) => [rowToProduct(data as ProductRow), ...prev]);
+      }
+      setNombre("");
+      setDetalle("");
+      setValorNumero("0.00");
+    } catch (e) {
+      setActionError(
+        e instanceof Error ? e.message : "Error al guardar el producto.",
+      );
+    } finally {
+      setIsSaving(false);
+    }
   }
 
-  function handleRemoveProduct(id: string) {
-    setProducts((prev) => prev.filter((product) => product.id !== id));
+  async function handleRemoveProduct(id: string) {
+    setActionError(null);
+    try {
+      const supabase = createClient();
+      const { error } = await supabase.from("products").delete().eq("id", id);
+
+      if (error) {
+        setActionError(error.message);
+        return;
+      }
+
+      setProducts((prev) => prev.filter((product) => product.id !== id));
+    } catch (e) {
+      setActionError(
+        e instanceof Error ? e.message : "Error al eliminar el producto.",
+      );
+    }
   }
+
+  const formDisabled = isLoadingInitial || !!listError || isSaving;
 
   return (
     <div className="min-h-screen bg-gray-50 text-gray-900">
@@ -159,6 +260,17 @@ export default function Home() {
             </div>
 
             <div className="mt-6 space-y-4">
+              {listError ? (
+                <p className="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700 ring-1 ring-red-100">
+                  {listError}
+                </p>
+              ) : null}
+              {actionError ? (
+                <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-900 ring-1 ring-amber-100">
+                  {actionError}
+                </p>
+              ) : null}
+
               <div className="space-y-2">
                 <label
                   htmlFor="productName"
@@ -171,8 +283,9 @@ export default function Home() {
                   name="productName"
                   placeholder="Ej. Computadora portátil"
                   value={nombre}
+                  disabled={formDisabled}
                   onChange={(e) => setNombre(e.target.value)}
-                  className="w-full rounded-lg bg-gray-50 px-3 py-3 text-sm text-gray-900 outline-none ring-1 ring-gray-200 transition focus:ring-2 focus:ring-orange-300 focus:shadow-[0_0_0_4px_rgba(249,115,22,0.08)]"
+                  className="w-full rounded-lg bg-gray-50 px-3 py-3 text-sm text-gray-900 outline-none ring-1 ring-gray-200 transition focus:ring-2 focus:ring-orange-300 focus:shadow-[0_0_0_4px_rgba(249,115,22,0.08)] disabled:cursor-not-allowed disabled:opacity-60"
                 />
               </div>
 
@@ -189,8 +302,9 @@ export default function Home() {
                   rows={4}
                   placeholder="Describe las características principales..."
                   value={detalle}
+                  disabled={formDisabled}
                   onChange={(e) => setDetalle(e.target.value)}
-                  className="w-full resize-none rounded-lg bg-gray-50 px-3 py-3 text-sm text-gray-900 outline-none ring-1 ring-gray-200 transition focus:ring-2 focus:ring-orange-300 focus:shadow-[0_0_0_4px_rgba(249,115,22,0.08)]"
+                  className="w-full resize-none rounded-lg bg-gray-50 px-3 py-3 text-sm text-gray-900 outline-none ring-1 ring-gray-200 transition focus:ring-2 focus:ring-orange-300 focus:shadow-[0_0_0_4px_rgba(249,115,22,0.08)] disabled:cursor-not-allowed disabled:opacity-60"
                 />
               </div>
 
@@ -211,27 +325,30 @@ export default function Home() {
                     name="productValue"
                     inputMode="decimal"
                     value={valorNumero}
+                    disabled={formDisabled}
                     onChange={(e) =>
                       setValorNumero(sanitizeMoneyNumberInput(e.target.value))
                     }
-                    className="w-full rounded-lg bg-gray-50 py-3 pl-9 pr-14 text-sm text-gray-900 outline-none ring-1 ring-gray-200 transition focus:ring-2 focus:ring-orange-300 focus:shadow-[0_0_0_4px_rgba(249,115,22,0.08)]"
+                    className="w-full rounded-lg bg-gray-50 py-3 pl-9 pr-14 text-sm text-gray-900 outline-none ring-1 ring-gray-200 transition focus:ring-2 focus:ring-orange-300 focus:shadow-[0_0_0_4px_rgba(249,115,22,0.08)] disabled:cursor-not-allowed disabled:opacity-60"
                     placeholder="0.00"
                   />
 
                   <div className="absolute right-2 top-1/2 flex -translate-y-1/2 flex-col items-center gap-0.5">
                     <button
                       type="button"
+                      disabled={formDisabled}
                       onClick={() => handleAdjustValor(+1)}
                       aria-label="Aumentar valor"
-                      className="flex h-6 w-6 items-center justify-center rounded-md text-gray-400 transition hover:bg-gray-100 hover:text-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-300"
+                      className="flex h-6 w-6 items-center justify-center rounded-md text-gray-400 transition hover:bg-gray-100 hover:text-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-300 disabled:pointer-events-none disabled:opacity-40"
                     >
                       <UpIcon />
                     </button>
                     <button
                       type="button"
+                      disabled={formDisabled}
                       onClick={() => handleAdjustValor(-1)}
                       aria-label="Disminuir valor"
-                      className="flex h-6 w-6 items-center justify-center rounded-md text-gray-400 transition hover:bg-gray-100 hover:text-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-300"
+                      className="flex h-6 w-6 items-center justify-center rounded-md text-gray-400 transition hover:bg-gray-100 hover:text-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-300 disabled:pointer-events-none disabled:opacity-40"
                     >
                       <DownIcon />
                     </button>
@@ -241,10 +358,12 @@ export default function Home() {
 
               <button
                 type="button"
-                onClick={handleAddProduct}
-                className="mt-4 inline-flex w-full items-center justify-center rounded-xl bg-orange-500 py-3 px-4 text-sm font-semibold text-white shadow-sm transition hover:bg-orange-600 focus:outline-none focus:ring-2 focus:ring-orange-300"
+                disabled={formDisabled}
+                onClick={() => void handleAddProduct()}
+                className="mt-4 inline-flex w-full items-center justify-center rounded-xl bg-orange-500 py-3 px-4 text-sm font-semibold text-white shadow-sm transition hover:bg-orange-600 focus:outline-none focus:ring-2 focus:ring-orange-300 disabled:cursor-not-allowed disabled:bg-orange-300"
               >
-                <span className="mr-2">+</span> Agregar Producto
+                <span className="mr-2">+</span>{" "}
+                {isSaving ? "Guardando…" : "Agregar Producto"}
               </button>
             </div>
           </section>
@@ -262,7 +381,22 @@ export default function Home() {
             </div>
 
             <div className="mt-14 flex min-h-[420px] items-center justify-center">
-              {products.length === 0 ? (
+              {isLoadingInitial ? (
+                <p className="text-sm text-gray-500">Cargando catálogo…</p>
+              ) : listError ? (
+                <p className="max-w-xs text-center text-sm text-red-600">
+                  No se pudo cargar la vitrina. Revisa la consola de Supabase,
+                  las variables en{" "}
+                  <code className="rounded bg-gray-200 px-1 py-0.5 text-xs">
+                    .env.local
+                  </code>{" "}
+                  y que la tabla{" "}
+                  <code className="rounded bg-gray-200 px-1 py-0.5 text-xs">
+                    products
+                  </code>{" "}
+                  exista.
+                </p>
+              ) : products.length === 0 ? (
                 <div className="max-w-xs text-center">
                   <div className="mx-auto mb-5 flex h-14 w-14 items-center justify-center rounded-full bg-gray-100 text-gray-500">
                     <CubeIcon />
@@ -271,8 +405,8 @@ export default function Home() {
                     Tu catálogo está vacío
                   </div>
                   <p className="mt-2 text-[11px] leading-relaxed text-gray-500">
-                    Registra tu primer producto en el panel izquierdo para
-                    verlo aparecer aquí instantáneamente.
+                    Registra tu primer producto en el panel izquierdo para verlo
+                    aparecer aquí instantáneamente.
                   </p>
                 </div>
               ) : (
@@ -302,7 +436,7 @@ export default function Home() {
                           </div>
                           <button
                             type="button"
-                            onClick={() => handleRemoveProduct(p.id)}
+                            onClick={() => void handleRemoveProduct(p.id)}
                             className="text-[11px] font-medium text-gray-400 underline underline-offset-2 transition hover:text-orange-500 focus:outline-none focus:text-orange-500"
                           >
                             Quitar
